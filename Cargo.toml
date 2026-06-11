@@ -1,5 +1,6 @@
 [package]
 description = "agent-contrapuntal"
+license = "MIT"
 repository = "https://github.com/SuperInstance/agent-contrapuntal"
 name = "agent-contrapuntal"
 version = "0.1.0"
