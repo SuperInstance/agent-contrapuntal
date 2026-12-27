@@ -26,6 +26,8 @@ For multi-agent systems, the same principles apply:
 
 Agents train through these species progressively, leveling up as they demonstrate mastery.
 
+The grader compares the voices note against note for every species; only the rule sets differ. Voices of different lengths, or empty ones, do not pass.
+
 ## Key Types
 
 ### `Species`
