@@ -106,12 +106,12 @@ impl Interval {
 
     /// Compute the interval between two MIDI pitch values.
     pub fn between(a: i32, b: i32) -> Interval {
-        Interval((b - a).abs())
+        Interval(b.saturating_sub(a).saturating_abs())
     }
 
     /// Reduce the interval to within one octave (0–11).
     pub fn simplified(&self) -> Interval {
-        Interval(self.0 % 12)
+        Interval((self.0.unsigned_abs() % 12) as i32)
     }
 }
 
@@ -292,11 +292,7 @@ impl VoicePair {
     }
 
     /// Create a voice pair from existing note sequences.
-    pub fn from_notes(
-        cantus_firmus: Vec<i32>,
-        counterpoint: Vec<i32>,
-        species: Species,
-    ) -> Self {
+    pub fn from_notes(cantus_firmus: Vec<i32>, counterpoint: Vec<i32>, species: Species) -> Self {
         VoicePair {
             cantus_firmus,
             counterpoint,
@@ -327,8 +323,8 @@ impl VoicePair {
             if self.cantus_firmus[i] != self.cantus_firmus[i - 1]
                 && self.counterpoint[i] != self.counterpoint[i - 1]
             {
-                let same_dir_cf = (self.cantus_firmus[i] - self.cantus_firmus[i - 1]).signum();
-                let same_dir_cp = (self.counterpoint[i] - self.counterpoint[i - 1]).signum();
+                let same_dir_cf = direction(&self.cantus_firmus, i);
+                let same_dir_cp = direction(&self.counterpoint, i);
                 if same_dir_cf == same_dir_cp && same_dir_cf != 0 {
                     parallels.push((i, intervals[i - 1], intervals[i]));
                 }
@@ -339,19 +335,17 @@ impl VoicePair {
 
     /// Check for contrary motion between two positions.
     pub fn is_contrary_at(&self, index: usize) -> bool {
-        if index == 0 || index >= self.cantus_firmus.len() {
+        if index == 0 || index >= self.len() {
             return false;
         }
-        let cf_dir = (self.cantus_firmus[index] - self.cantus_firmus[index - 1]).signum();
-        let cp_dir = (self.counterpoint[index] - self.counterpoint[index - 1]).signum();
+        let cf_dir = direction(&self.cantus_firmus, index);
+        let cp_dir = direction(&self.counterpoint, index);
         cf_dir != 0 && cp_dir != 0 && cf_dir != cp_dir
     }
 
     /// Count positions with contrary motion.
     pub fn contrary_motion_count(&self) -> usize {
-        (1..self.cantus_firmus.len())
-            .filter(|&i| self.is_contrary_at(i))
-            .count()
+        (1..self.len()).filter(|&i| self.is_contrary_at(i)).count()
     }
 
     /// Length of the voice pair (number of note pairs).
@@ -397,6 +391,11 @@ impl VoicePair {
     }
 }
 
+/// -1, 0 or 1: how `line` moves into `index`.
+fn direction(line: &[i32], index: usize) -> i32 {
+    line[index].cmp(&line[index - 1]) as i32
+}
+
 /// A grade evaluating how well a voice pair follows counterpoint rules.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CounterpointGrade {
@@ -423,6 +422,13 @@ impl CounterpointGrade {
             }
         }
 
+        // Voices are compared note against note: without a note for every
+        // note there is nothing to pass.
+        if pair.is_empty() || pair.cantus_firmus.len() != pair.counterpoint.len() {
+            rule_results.push(("EqualNonEmptyVoices".to_string(), false, 2.0));
+            total_penalty += 2.0;
+        }
+
         // Base score from consonance
         let consonance = pair.average_consonance();
         // Penalty factor (each violation reduces score)
@@ -443,21 +449,32 @@ impl CounterpointGrade {
                 let has_parallel_fifths = parallels
                     .iter()
                     .any(|&(_, a, b)| a.simplified().0 == 7 && b.simplified().0 == 7);
-                (!has_parallel_fifths, if has_parallel_fifths { 2.0 } else { 0.0 })
+                (
+                    !has_parallel_fifths,
+                    if has_parallel_fifths { 2.0 } else { 0.0 },
+                )
             }
             ContrapuntalRule::NoParallelOctaves => {
                 let parallels = pair.parallel_intervals();
                 let has_parallel_octaves = parallels
                     .iter()
-                    .any(|&(_, a, b)| a.simplified().0 == 0 && b.simplified().0 == 0);
-                (!has_parallel_octaves, if has_parallel_octaves { 2.0 } else { 0.0 })
+                    // A unison is not an octave; it has its own rule.
+                    .any(|&(_, a, b)| {
+                        let octave = |iv: Interval| iv.0 != 0 && iv.simplified().0 == 0;
+                        octave(a) && octave(b)
+                    });
+                (
+                    !has_parallel_octaves,
+                    if has_parallel_octaves { 2.0 } else { 0.0 },
+                )
             }
             ContrapuntalRule::NoParallelUnisons => {
                 let parallels = pair.parallel_intervals();
-                let has_parallel_unisons = parallels.iter().any(|&(_, a, b)| {
-                    a.0 == 0 && b.0 == 0 && pair.cantus_firmus[0] == pair.counterpoint[0]
-                });
-                (!has_parallel_unisons, if has_parallel_unisons { 2.0 } else { 0.0 })
+                let has_parallel_unisons = parallels.iter().any(|&(_, a, b)| a.0 == 0 && b.0 == 0);
+                (
+                    !has_parallel_unisons,
+                    if has_parallel_unisons { 2.0 } else { 0.0 },
+                )
             }
             ContrapuntalRule::NoDirectFifthsOrOctaves => {
                 // Simplified check: last interval is a perfect consonance reached by similar motion
@@ -466,10 +483,8 @@ impl CounterpointGrade {
                     let last_iv = pair.interval_at(last).unwrap();
                     let simplified = last_iv.simplified().0;
                     if simplified == 0 || simplified == 7 {
-                        let cf_dir =
-                            (pair.cantus_firmus[last] - pair.cantus_firmus[last - 1]).signum();
-                        let cp_dir =
-                            (pair.counterpoint[last] - pair.counterpoint[last - 1]).signum();
+                        let cf_dir = direction(&pair.cantus_firmus, last);
+                        let cp_dir = direction(&pair.counterpoint, last);
                         if cf_dir == cp_dir && cf_dir != 0 {
                             return (false, 1.5);
                         }
@@ -530,10 +545,7 @@ impl CounterpointGrade {
                 (!exceeds, if exceeds { 0.5 } else { 0.0 })
             }
             ContrapuntalRule::MinVoiceSeparation(min) => {
-                let violates = pair
-                    .intervals()
-                    .iter()
-                    .any(|iv| iv.0 < *min && iv.0 != 0);
+                let violates = pair.intervals().iter().any(|iv| iv.0 < *min && iv.0 != 0);
                 (!violates, if violates { 1.0 } else { 0.0 })
             }
         }
@@ -541,7 +553,7 @@ impl CounterpointGrade {
 
     fn has_melodic_tritone(line: &[i32]) -> bool {
         for i in 1..line.len() {
-            if (line[i] - line[i - 1]).abs() == 6 {
+            if line[i].abs_diff(line[i - 1]) == 6 {
                 return true;
             }
         }
@@ -550,7 +562,7 @@ impl CounterpointGrade {
 
     fn exceeds_leap(line: &[i32], max: i32) -> bool {
         for i in 1..line.len() {
-            if (line[i] - line[i - 1]).abs() > max {
+            if i64::from(line[i].abs_diff(line[i - 1])) > i64::from(max) {
                 return true;
             }
         }
@@ -585,8 +597,17 @@ impl CounterpointGrade {
 
 impl fmt::Display for CounterpointGrade {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        writeln!(f, "Counterpoint Grade ({}) — Score: {:.2}", self.species, self.overall_score)?;
-        writeln!(f, "Letter: {} | Failed: {} rules", self.letter_grade(), self.failed_count())?;
+        writeln!(
+            f,
+            "Counterpoint Grade ({}) — Score: {:.2}",
+            self.species, self.overall_score
+        )?;
+        writeln!(
+            f,
+            "Letter: {} | Failed: {} rules",
+            self.letter_grade(),
+            self.failed_count()
+        )?;
         for (rule, passed, penalty) in &self.rule_results {
             let status = if *passed { "✓" } else { "✗" };
             writeln!(f, "  {} {} (penalty: {:.1})", status, rule, penalty)?;
@@ -632,9 +653,14 @@ impl SpeciesProgression {
 
     /// Record a grade attempt at the current species.
     /// Returns true if the agent advances to the next species.
+    /// A grade for any other species is not recorded.
     pub fn record_grade(&mut self, grade: &CounterpointGrade) -> bool {
+        if grade.species != self.current_species {
+            return false;
+        }
         *self.attempts.entry(self.current_species).or_insert(0) += 1;
-        self.scores.insert(self.current_species, grade.overall_score);
+        let best = self.scores.entry(self.current_species).or_insert(0.0);
+        *best = best.max(grade.overall_score);
 
         if grade.overall_score >= self.advancement_threshold {
             self.promote()
@@ -645,7 +671,11 @@ impl SpeciesProgression {
 
     /// Attempt to promote to the next species level.
     pub fn promote(&mut self) -> bool {
-        let score = self.scores.get(&self.current_species).copied().unwrap_or(0.0);
+        let score = self
+            .scores
+            .get(&self.current_species)
+            .copied()
+            .unwrap_or(0.0);
         match self.current_species {
             Species::First => {
                 self.promotion_history.push((Species::First, score));
@@ -668,7 +698,9 @@ impl SpeciesProgression {
                 true
             }
             Species::Fifth => {
-                self.promotion_history.push((Species::Fifth, score));
+                if !self.passed_species().contains(&Species::Fifth) {
+                    self.promotion_history.push((Species::Fifth, score));
+                }
                 false // Already at max
             }
         }
@@ -691,15 +723,15 @@ impl SpeciesProgression {
 
     /// Number of attempts at the current species.
     pub fn current_attempts(&self) -> u32 {
-        self.attempts.get(&self.current_species).copied().unwrap_or(0)
+        self.attempts
+            .get(&self.current_species)
+            .copied()
+            .unwrap_or(0)
     }
 
     /// Which species the agent has passed.
     pub fn passed_species(&self) -> Vec<Species> {
-        self.promotion_history
-            .iter()
-            .map(|&(s, _)| s)
-            .collect()
+        self.promotion_history.iter().map(|&(s, _)| s).collect()
     }
 
     /// Progress as a percentage (0–100).
@@ -794,7 +826,10 @@ mod tests {
     #[test]
     fn test_consonance_scores() {
         assert_eq!(IntervalQuality::PerfectConsonance.consonance_score(), 1.0);
-        assert_eq!(IntervalQuality::ImperfectConsonance.consonance_score(), 0.75);
+        assert_eq!(
+            IntervalQuality::ImperfectConsonance.consonance_score(),
+            0.75
+        );
         assert!(IntervalQuality::MildDissonance.consonance_score() < 0.5);
         assert_eq!(IntervalQuality::StrongDissonance.consonance_score(), 0.0);
     }
@@ -823,8 +858,12 @@ mod tests {
 
     #[test]
     fn test_rule_description() {
-        assert!(ContrapuntalRule::NoParallelFifths.description().contains("parallel fifths"));
-        assert!(ContrapuntalRule::PreferContraryMotion.description().contains("contrary"));
+        assert!(ContrapuntalRule::NoParallelFifths
+            .description()
+            .contains("parallel fifths"));
+        assert!(ContrapuntalRule::PreferContraryMotion
+            .description()
+            .contains("contrary"));
     }
 
     #[test]
@@ -850,20 +889,12 @@ mod tests {
     #[test]
     fn test_voice_pair_consonance() {
         // All consonant: C-E (M3), D-F (m3), E-G (m3)
-        let good = VoicePair::from_notes(
-            vec![60, 62, 64],
-            vec![64, 65, 67],
-            Species::First,
-        );
+        let good = VoicePair::from_notes(vec![60, 62, 64], vec![64, 65, 67], Species::First);
         assert!(good.all_consonant());
         assert!(good.average_consonance() > 0.7);
 
         // Dissonant: C-C# (m2)
-        let bad = VoicePair::from_notes(
-            vec![60, 60],
-            vec![61, 66],
-            Species::First,
-        );
+        let bad = VoicePair::from_notes(vec![60, 60], vec![61, 66], Species::First);
         assert!(!bad.all_consonant());
     }
 
@@ -887,8 +918,8 @@ mod tests {
     fn test_parallel_intervals_detection() {
         // Parallel fifths: both intervals are P5 and motion is similar
         let pair = VoicePair::from_notes(
-            vec![60, 62],  // C → D
-            vec![67, 69],  // G → A (both up, P5 → P5)
+            vec![60, 62], // C → D
+            vec![67, 69], // G → A (both up, P5 → P5)
             Species::First,
         );
         let parallels = pair.parallel_intervals();
@@ -898,11 +929,7 @@ mod tests {
     #[test]
     fn test_counterpoint_grade_simple_passing() {
         // C-G (P5), D-A (P5) — parallel fifths, should fail
-        let failing = VoicePair::from_notes(
-            vec![60, 62],
-            vec![67, 69],
-            Species::First,
-        );
+        let failing = VoicePair::from_notes(vec![60, 62], vec![67, 69], Species::First);
         let grade = CounterpointGrade::evaluate(&failing);
         assert!(!grade.all_passed());
         assert!(grade.failed_count() > 0);
@@ -1034,24 +1061,17 @@ mod tests {
     #[test]
     fn test_no_melodic_tritone_rule() {
         // Melodic tritone: 60 → 66
-        let pair = VoicePair::from_notes(
-            vec![60, 66],
-            vec![67, 67],
-            Species::First,
-        );
+        let pair = VoicePair::from_notes(vec![60, 66], vec![67, 67], Species::First);
         let grade = CounterpointGrade::evaluate(&pair);
-        assert!(grade.rule_results.iter().any(|(r, passed, _)| {
-            r.contains("NoMelodicTritones") && !passed
-        }));
+        assert!(grade
+            .rule_results
+            .iter()
+            .any(|(r, passed, _)| { r.contains("NoMelodicTritones") && !passed }));
     }
 
     #[test]
     fn test_voice_pair_from_notes() {
-        let pair = VoicePair::from_notes(
-            vec![60, 62, 64],
-            vec![64, 65, 67],
-            Species::Second,
-        );
+        let pair = VoicePair::from_notes(vec![60, 62, 64], vec![64, 65, 67], Species::Second);
         assert_eq!(pair.len(), 3);
         assert_eq!(pair.species, Species::Second);
         assert!(!pair.is_empty());
@@ -1073,23 +1093,21 @@ mod tests {
             Species::First,
         );
         let grade = CounterpointGrade::evaluate(&pair);
-        assert!(grade.rule_results.iter().any(|(r, passed, _)| {
-            r.contains("NoParallelOctaves") && !passed
-        }));
+        assert!(grade
+            .rule_results
+            .iter()
+            .any(|(r, passed, _)| { r.contains("NoParallelOctaves") && !passed }));
     }
 
     #[test]
     fn test_begin_end_with_perfect_consonance() {
         // Bad: starts with M3 (imperfect), ends with m3 (imperfect)
-        let pair = VoicePair::from_notes(
-            vec![60, 62, 64],
-            vec![64, 65, 67],
-            Species::First,
-        );
+        let pair = VoicePair::from_notes(vec![60, 62, 64], vec![64, 65, 67], Species::First);
         let grade = CounterpointGrade::evaluate(&pair);
-        assert!(grade.rule_results.iter().any(|(r, passed, _)| {
-            r.contains("BeginWithPerfectConsonance") && !passed
-        }));
+        assert!(grade
+            .rule_results
+            .iter()
+            .any(|(r, passed, _)| { r.contains("BeginWithPerfectConsonance") && !passed }));
     }
 
     #[test]
